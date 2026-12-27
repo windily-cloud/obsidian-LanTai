@@ -12,6 +12,7 @@ import {
 	Notice,
 	Platform,
 	SearchComponent,
+	setIcon,
 	Setting
 } from 'obsidian';
 import { noopAsync } from 'obsidian-dev-utils/function';
@@ -37,6 +38,7 @@ import type {
 import type { StorageSecrets } from '../../storage/storage-secrets.ts';
 import type { GallerySession } from './gallery-session.ts';
 import type { GalleryUploadRequest } from './gallery-uploader.ts';
+import type { SkeletonImageHandle } from './skeleton-image.ts';
 
 import { ObsidianGallerySessionStore } from '../../adapters/obsidian/gallery-session.obsidian.ts';
 import { t } from '../../i18n/index.ts';
@@ -62,30 +64,84 @@ import {
 	GALLERY_PANEL_WIDTH_MAX,
 	GALLERY_PANEL_WIDTH_MIN
 } from './gallery-session.ts';
+import {
+	dimensionCacheKey,
+	ImageDimensionCache,
+	isValidDimensions,
+	resolveAspectRatio
+} from './image-dimensions.ts';
 import { GalleryDetailPanel } from './lantai-detail-panel.ts';
+import {
+	computeMasonryColumnCount,
+	estimateMasonryCardWeight,
+	pickShortestColumn
+} from './masonry-layout.ts';
+import { createSkeletonImage } from './skeleton-image.ts';
 
 export const STORAGE_GALLERY_VIEW_TYPE = 'lantai-storage-gallery';
 
+const CARD_ASPECT_RATIO = '1 / 1';
+const CARD_VISIBLE_TAG_COUNT = 3;
+const EAGER_ROW_MULTIPLIER = 2;
+const FALLBACK_CONTENT_WIDTH = 720;
+const INITIAL_SKELETON_COUNT = 12;
 const LIGHTBOX_CENTER_RATIO = 0.5;
+const LIGHTBOX_DISK_CACHE_THRESHOLD_MS = 50;
+const LIGHTBOX_ERROR_ICON = 'image-off';
 const LIGHTBOX_MAX_SCALE = 8;
 const LIGHTBOX_MIN_SCALE = 0.25;
 const LIGHTBOX_WHEEL_LINE_HEIGHT = 16;
 const LIGHTBOX_ZOOM_SENSITIVITY = 0.0015;
+const MIN_COLUMN_COUNT = 1;
+const MIN_POSITIVE = 0;
+const NOT_FOUND_INDEX = -1;
 const PAGE_SIZE = 48;
-const SEARCH_DEBOUNCE_MS = 250;
+const REMOVE_SINGLE_ENTRY = 1;
 const SCROLL_LOAD_THRESHOLD = 300;
-const CARD_VISIBLE_TAG_COUNT = 3;
+const SEARCH_DEBOUNCE_MS = 250;
+const SKELETON_RATIO_PORTRAIT = 0.75;
+const SKELETON_RATIO_LANDSCAPE = 1.33;
+const SKELETON_RATIO_SQUARE = 1;
+const SKELETON_RATIO_TALL = 0.8;
+const SKELETON_RATIO_WIDE = 1.5;
+const SKELETON_RATIO_NEAR_SQUARE = 0.9;
+const SKELETON_MASONRY_RATIOS = [
+	SKELETON_RATIO_PORTRAIT,
+	SKELETON_RATIO_LANDSCAPE,
+	SKELETON_RATIO_SQUARE,
+	SKELETON_RATIO_TALL,
+	SKELETON_RATIO_WIDE,
+	SKELETON_RATIO_NEAR_SQUARE
+] as const;
 
 interface ButtonWithDisabledState {
 	setDisabled(disabled: boolean): unknown;
 }
 
+interface CreateCardActionButtonOptions {
+	readonly danger?: boolean;
+	readonly icon: string;
+	readonly label: string;
+	onClick(): void;
+}
+
 interface DeleteStorageImageModalConstructorParams {
 	readonly app: App;
 	readonly description?: string;
-	readonly file: GalleryImage;
+	readonly file?: GalleryImage;
 	onConfirm(): Promise<void>;
 	readonly references: RemoteImageReference[];
+	readonly title?: string;
+}
+
+interface GalleryCardEntry {
+	readonly cardEl: HTMLElement;
+	colIndex: number;
+	image: GalleryImage;
+	ratio: number;
+	readonly selectButtonEl: HTMLButtonElement;
+	readonly skeletonImage: SkeletonImageHandle;
+	weight: number;
 }
 
 type GalleryLayout = 'cards' | 'masonry';
@@ -117,9 +173,10 @@ interface StorageImageLightboxModalConstructorParams {
 
 class DeleteStorageImageModal extends Modal {
 	private readonly description: string | undefined;
-	private readonly file: GalleryImage;
+	private readonly file: GalleryImage | undefined;
 	private readonly onConfirm: () => Promise<void>;
 	private readonly references: RemoteImageReference[];
+	private readonly title: string | undefined;
 
 	public constructor(params: DeleteStorageImageModalConstructorParams) {
 		super(params.app);
@@ -127,6 +184,7 @@ class DeleteStorageImageModal extends Modal {
 		this.file = params.file;
 		this.onConfirm = (): Promise<void> => params.onConfirm();
 		this.references = params.references;
+		this.title = params.title;
 	}
 
 	public override onClose(): void {
@@ -134,10 +192,10 @@ class DeleteStorageImageModal extends Modal {
 	}
 
 	public override onOpen(): void {
-		this.setTitle(t('gallery.deleteTitle'));
+		this.setTitle(this.title ?? t('gallery.deleteTitle'));
 		this.contentEl.createEl('p', {
 			text: this.description
-				?? t('gallery.permanentlyDeletes', { key: this.file.key })
+				?? t('gallery.permanentlyDeletes', { key: this.file?.key ?? '' })
 		});
 		if (this.references.length > 0) {
 			this.contentEl.createEl('p', {
@@ -182,6 +240,7 @@ class DeleteStorageImageModal extends Modal {
 
 class StorageImageLightboxModal extends Modal {
 	private draggingPointerId: number | undefined;
+	private errorEl: HTMLElement | undefined;
 	private readonly fileName: string;
 	private imageEl: HTMLImageElement | undefined;
 	private offsetX = 0;
@@ -190,6 +249,7 @@ class StorageImageLightboxModal extends Modal {
 	private pointerY = 0;
 	private readonly publicUrl: string;
 	private scale = 1;
+	private skeletonEl: HTMLElement | undefined;
 	private stageEl: HTMLElement | undefined;
 
 	public constructor(params: StorageImageLightboxModalConstructorParams) {
@@ -200,7 +260,9 @@ class StorageImageLightboxModal extends Modal {
 
 	public override onClose(): void {
 		this.draggingPointerId = undefined;
+		this.errorEl = undefined;
 		this.imageEl = undefined;
+		this.skeletonEl = undefined;
 		this.stageEl = undefined;
 		this.contentEl.empty();
 	}
@@ -213,11 +275,32 @@ class StorageImageLightboxModal extends Modal {
 		this.imageEl = this.stageEl.createEl('img', {
 			attr: {
 				alt: this.fileName,
+				decoding: 'auto',
 				draggable: 'false',
-				src: this.publicUrl
+				fetchpriority: 'high',
+				loading: 'eager'
 			}
 		});
 		this.imageEl.addClass('lantai-gallery-lightbox-image');
+		const loadStartMs = performance.now();
+		this.imageEl.addEventListener('load', () => {
+			if (!this.imageEl || this.imageEl.naturalWidth <= MIN_POSITIVE) {
+				return;
+			}
+			this.markLoaded(performance.now() - loadStartMs < LIGHTBOX_DISK_CACHE_THRESHOLD_MS);
+		});
+		this.imageEl.addEventListener('error', () => {
+			this.markError();
+		});
+		this.imageEl.src = this.publicUrl;
+		if (this.imageEl.complete && this.imageEl.naturalWidth > MIN_POSITIVE) {
+			this.markLoaded(true);
+		} else {
+			this.skeletonEl = this.stageEl.createDiv({
+				attr: { 'aria-hidden': 'true' },
+				cls: 'lantai-gallery-lightbox-skeleton'
+			});
+		}
 		this.stageEl.addEventListener('click', (event) => {
 			if (event.target === this.stageEl) {
 				this.close();
@@ -260,6 +343,37 @@ class StorageImageLightboxModal extends Modal {
 		this.pointerX = event.clientX;
 		this.pointerY = event.clientY;
 		this.applyTransform();
+	}
+
+	private markError(): void {
+		this.skeletonEl?.remove();
+		this.skeletonEl = undefined;
+		this.imageEl?.addClass('is-hidden');
+		if (!this.stageEl || this.errorEl !== undefined) {
+			return;
+		}
+		this.errorEl = this.stageEl.createDiv({
+			attr: {
+				'aria-label': this.fileName,
+				'role': 'img'
+			},
+			cls: 'lantai-gallery-lightbox-error'
+		});
+		const iconEl = this.errorEl.createSpan({
+			attr: { 'aria-hidden': 'true' },
+			cls: 'lantai-skeleton-error-icon'
+		});
+		setIcon(iconEl, LIGHTBOX_ERROR_ICON);
+	}
+
+	private markLoaded(instant: boolean): void {
+		this.skeletonEl?.remove();
+		this.skeletonEl = undefined;
+		this.errorEl?.remove();
+		this.errorEl = undefined;
+		this.imageEl?.removeClass('is-hidden');
+		this.imageEl?.toggleClass('is-instant', instant);
+		this.imageEl?.addClass('is-loaded');
 	}
 
 	private startDragging(event: PointerEvent): void {
@@ -366,6 +480,17 @@ export class StorageGalleryView extends ItemView {
 	private uploadEl: HTMLElement | undefined;
 	private readonly brokenImageHandled = new Set<string>();
 	private readonly brokenImageInFlight = new Set<string>();
+	private readonly cardByKey = new Map<string, GalleryCardEntry>();
+	private readonly cardEntries: GalleryCardEntry[] = [];
+	private readonly dimensionCache: ImageDimensionCache;
+	private masonryColCount = MIN_COLUMN_COUNT;
+	private masonryColumnEls: HTMLElement[] = [];
+	private masonryColumnHeights: number[] = [];
+	private readonly multiSelectedKeys = new Set<string>();
+	private resizeObserver: ResizeObserver | undefined;
+	private selectionBarEl: HTMLElement | undefined;
+	private selectionCountEl: HTMLElement | undefined;
+	private showingInitialSkeleton = false;
 
 	public constructor(params: StorageGalleryViewConstructorParams) {
 		super(params.leaf);
@@ -379,6 +504,20 @@ export class StorageGalleryView extends ItemView {
 		};
 		this.settings = params.settings;
 		this.sessionStore = new ObsidianGallerySessionStore({ app: this.app });
+		this.dimensionCache = new ImageDimensionCache({
+			storage: {
+				load: (key: string): unknown => this.app.loadLocalStorage(key),
+				save: (key: string, data: unknown): void => {
+					this.app.saveLocalStorage(key, data);
+				}
+			},
+			timerHost: {
+				clearTimeout: (id: number): void => {
+					this.contentEl.win.clearTimeout(id);
+				},
+				setTimeout: (callback: () => void, delayMs: number): number => this.contentEl.win.setTimeout(callback, delayMs)
+			}
+		});
 		this.applySession(this.sessionStore.read());
 	}
 
@@ -399,6 +538,17 @@ export class StorageGalleryView extends ItemView {
 		if (this.searchTimer !== undefined) {
 			this.contentEl.win.clearTimeout(this.searchTimer);
 		}
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = undefined;
+		this.cardEntries.length = 0;
+		this.cardByKey.clear();
+		this.multiSelectedKeys.clear();
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
+		this.selectionBarEl = undefined;
+		this.selectionCountEl = undefined;
+		this.showingInitialSkeleton = false;
+		this.dimensionCache.flush();
 		this.sessionStore.flush();
 		this.contentEl.empty();
 		return noopAsync();
@@ -422,6 +572,7 @@ export class StorageGalleryView extends ItemView {
 			});
 		this.buildSourceControls(toolbarEl);
 		const controlsEl = toolbarEl.createDiv('lantai-gallery-controls');
+		this.buildSelectionControls(controlsEl);
 		this.profileEl = controlsEl.createDiv('lantai-gallery-profile');
 		this.profileDropdown = new DropdownComponent(this.profileEl).onChange(
 			(profileId) => {
@@ -461,6 +612,8 @@ export class StorageGalleryView extends ItemView {
 		this.splitEl = this.contentEl.createDiv('lantai-gallery-split');
 		this.scrollEl = this.splitEl.createDiv('lantai-gallery-body');
 		this.gridEl = this.scrollEl.createDiv('lantai-gallery-grid');
+		this.bindGridResizeObserver();
+		this.masonryColCount = this.measureColumnCount();
 		this.updateLayout();
 		this.emptyEl = this.scrollEl.createDiv('lantai-gallery-empty');
 		this.loadingEl = this.scrollEl.createDiv('lantai-gallery-loading');
@@ -515,6 +668,20 @@ export class StorageGalleryView extends ItemView {
 				editor.replaceSelection(embed);
 			})
 		);
+		this.registerDomEvent(this.contentEl, 'keydown', (event) => {
+			if (event.key !== 'Escape' || this.multiSelectedKeys.size === MIN_POSITIVE) {
+				return;
+			}
+			const target = event.target;
+			if (
+				target instanceof Node
+				&& (target.instanceOf(HTMLInputElement) || target.instanceOf(HTMLTextAreaElement))
+			) {
+				return;
+			}
+			event.preventDefault();
+			this.clearMultiSelection();
+		});
 		this.toggleSourceControls();
 		await this.loadActiveSource();
 	}
@@ -624,22 +791,29 @@ export class StorageGalleryView extends ItemView {
 			return;
 		}
 		this.loading = true;
-		this.loadingEl?.setText(t('gallery.loading'));
+		if (this.cardEntries.length > MIN_POSITIVE) {
+			this.loadingEl?.setText(t('gallery.loading'));
+		}
 		const generation = this.loadGeneration;
 		try {
 			const page = await source.loadMore(PAGE_SIZE);
 			if (generation !== this.loadGeneration) {
 				return;
 			}
-			this.hasMore = page.hasMore;
-			for (const image of page.items) {
-				await this.renderFile(image, generation);
+			const urls = await Promise.all(
+				page.items.map((image) => Promise.resolve(source.thumbnailUrl(image)))
+			);
+			if (generation !== this.loadGeneration) {
+				return;
 			}
+			this.hasMore = page.hasMore;
+			this.mountPage(page.items, urls, generation);
 			this.updateEmptyState();
 		} catch (error) {
 			if (generation !== this.loadGeneration) {
 				return;
 			}
+			this.clearInitialSkeleton();
 			throw error;
 		} finally {
 			if (generation === this.loadGeneration) {
@@ -657,28 +831,105 @@ export class StorageGalleryView extends ItemView {
 		}
 	}
 
-	private async renderFile(
-		image: GalleryImage,
+	private mountPage(
+		items: readonly GalleryImage[],
+		urls: readonly string[],
 		generation: number
-	): Promise<void> {
+	): void {
+		this.clearInitialSkeleton();
+		if (this.layout === 'masonry' && items.length > MIN_POSITIVE) {
+			this.ensureMasonryColumns();
+		}
+		for (let index = MIN_POSITIVE; index < items.length; index += MIN_COLUMN_COUNT) {
+			const image = items[index];
+			const url = urls[index];
+			if (image === undefined || url === undefined || this.cardByKey.has(image.key)) {
+				continue;
+			}
+			this.mountCard(image, url, generation);
+		}
+	}
+
+	private mountCard(
+		image: GalleryImage,
+		url: string,
+		generation: number
+	): void {
 		const source = this.source;
 		if (!this.gridEl || !source) {
 			return;
 		}
-		const url = await source.thumbnailUrl(image);
-		if (generation !== this.loadGeneration) {
-			return;
-		}
 		this.previewUrls.set(image.key, url);
 		this.loadedImages.set(image.key, image);
-		const cardEl = this.gridEl.createDiv('lantai-gallery-card');
+
+		const cardIndex = this.cardEntries.length;
+		const colCount = Math.max(MIN_COLUMN_COUNT, this.masonryColCount);
+		const isHighPriority = cardIndex < colCount;
+		const isEager = cardIndex < colCount * EAGER_ROW_MULTIPLIER;
+		const meta = image.image;
+		const hasBackendDims = meta !== undefined && isValidDimensions(meta.width, meta.height);
+		const cacheKey = hasBackendDims ? undefined : dimensionCacheKey(image);
+		const ratio = this.resolveCardRatio(image);
+		const weight = estimateMasonryCardWeight(ratio);
+
+		let parentEl: HTMLElement = this.gridEl;
+		let colIndex = MIN_POSITIVE;
+		if (this.layout === 'masonry') {
+			this.ensureMasonryColumns();
+			colIndex = pickShortestColumn(this.masonryColumnHeights);
+			parentEl = this.masonryColumnEls[colIndex] ?? this.gridEl;
+			this.masonryColumnHeights[colIndex] = (this.masonryColumnHeights[colIndex] ?? MIN_POSITIVE) + weight;
+		}
+
+		const cardEl = parentEl.createDiv('lantai-gallery-card');
 		cardEl.dataset['objectKey'] = image.key;
 		cardEl.tabIndex = 0;
 		cardEl.toggleClass('is-selected', image.key === this.selectedKey);
-		const imageEl = cardEl.createEl('img', {
-			attr: { alt: displayTitle(image), draggable: 'false', loading: 'lazy', src: url }
+
+		const skeletonImage = createSkeletonImage(cardEl, {
+			alt: displayTitle(image),
+			aspectRatio: this.layout === 'cards' ? CARD_ASPECT_RATIO : ratio,
+			containerClass: 'lantai-gallery-image-frame',
+			...(isHighPriority ? { fetchPriority: 'high' as const } : {}),
+			...(hasBackendDims ? { height: meta.height, width: meta.width } : {}),
+			imgClass: 'lantai-gallery-image',
+			loading: isEager ? 'eager' : 'lazy',
+			...(cacheKey === undefined
+				? {}
+				: {
+					onDimensions: (naturalWidth: number, naturalHeight: number): void => {
+						this.dimensionCache.remember(cacheKey, naturalWidth, naturalHeight);
+					}
+				}),
+			...(source.kind === 'recent'
+				? {
+					onError: (): void => {
+						this.handleBrokenImage(image, skeletonImage, generation).catch(
+							(error: unknown) => {
+								this.showError(error);
+							}
+						);
+					}
+				}
+				: {}),
+			src: url
 		});
-		imageEl.addClass('lantai-gallery-image');
+
+		const selectButtonEl = this.renderCardOverlay(cardEl, image, url);
+		const entry: GalleryCardEntry = {
+			cardEl,
+			colIndex,
+			image,
+			ratio,
+			selectButtonEl,
+			skeletonImage,
+			weight
+		};
+		this.cardEntries.push(entry);
+		this.cardByKey.set(image.key, entry);
+		this.syncCardSelection(entry);
+
+		this.renderCardTags(skeletonImage.containerEl, image);
 		this.renderCardCaption(cardEl, image);
 		cardEl.addEventListener('dblclick', () => {
 			this.openLightbox(displayTitle(image), url);
@@ -688,15 +939,6 @@ export class StorageGalleryView extends ItemView {
 				this.openDetail(image, url);
 			}
 		});
-		if (source.kind === 'recent') {
-			imageEl.addEventListener('error', () => {
-				this.handleBrokenImage(image, imageEl, generation).catch(
-					(error: unknown) => {
-						this.showError(error);
-					}
-				);
-			});
-		}
 		cardEl.addEventListener('contextmenu', (event) => {
 			if (cardEl.dataset['lantaiLongPress'] === '1') {
 				event.preventDefault();
@@ -909,7 +1151,7 @@ export class StorageGalleryView extends ItemView {
 
 	private async handleBrokenImage(
 		image: GalleryImage,
-		imageEl: HTMLImageElement,
+		skeletonImage: SkeletonImageHandle,
 		generation: number
 	): Promise<void> {
 		const source = this.source;
@@ -933,7 +1175,7 @@ export class StorageGalleryView extends ItemView {
 				if (generation !== this.loadGeneration) {
 					return;
 				}
-				imageEl.src = url;
+				skeletonImage.setSrc(url);
 				return;
 			}
 			await source.purge(image);
@@ -1015,9 +1257,29 @@ export class StorageGalleryView extends ItemView {
 	}
 
 	private removeCard(key: string): void {
-		this.findCard(key)?.remove();
+		const entry = this.cardByKey.get(key);
+		if (entry !== undefined) {
+			entry.cardEl.remove();
+			this.cardByKey.delete(key);
+			const entryIndex = this.cardEntries.indexOf(entry);
+			if (entryIndex !== NOT_FOUND_INDEX) {
+				this.cardEntries.splice(entryIndex, REMOVE_SINGLE_ENTRY);
+			}
+			if (this.layout === 'masonry') {
+				const currentHeight = this.masonryColumnHeights[entry.colIndex];
+				if (currentHeight !== undefined) {
+					this.masonryColumnHeights[entry.colIndex] = Math.max(
+						MIN_POSITIVE,
+						currentHeight - entry.weight
+					);
+				}
+			}
+		}
 		this.previewUrls.delete(key);
 		this.loadedImages.delete(key);
+		if (this.multiSelectedKeys.delete(key)) {
+			this.syncSelectionBar();
+		}
 		if (this.selectedKey === key) {
 			this.closePanel();
 		}
@@ -1030,11 +1292,18 @@ export class StorageGalleryView extends ItemView {
 		this.brokenImageInFlight.clear();
 		this.previewUrls.clear();
 		this.loadedImages.clear();
-		this.gridEl?.empty();
+		this.cardEntries.length = 0;
+		this.cardByKey.clear();
+		this.multiSelectedKeys.clear();
+		this.syncSelectionBar();
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
 		this.hasMore = true;
 		this.loading = false;
 		this.emptyEl?.setText('');
-		this.loadingEl?.setText(t('gallery.loading'));
+		this.loadingEl?.setText('');
+		this.masonryColCount = this.measureColumnCount();
+		this.renderInitialSkeleton();
 		try {
 			const source = await this.createActiveSource();
 			if (generation !== this.loadGeneration) {
@@ -1052,6 +1321,7 @@ export class StorageGalleryView extends ItemView {
 			if (generation !== this.loadGeneration) {
 				return true;
 			}
+			this.clearInitialSkeleton();
 			this.source = undefined;
 			this.hasMore = false;
 			this.loading = false;
@@ -1177,7 +1447,7 @@ export class StorageGalleryView extends ItemView {
 	}
 
 	private updateEmptyState(): void {
-		if ((this.gridEl?.childElementCount ?? 0) > 0) {
+		if (this.cardEntries.length > MIN_POSITIVE) {
 			this.emptyEl?.setText('');
 			return;
 		}
@@ -1199,6 +1469,178 @@ export class StorageGalleryView extends ItemView {
 			buttonEl.setAttribute('aria-pressed', String(isMasonry));
 			buttonEl.setAttribute('aria-label', t('gallery.masonryAria'));
 		}
+		this.rebuildLayout();
+	}
+
+	private bindGridResizeObserver(): void {
+		const gridEl = this.gridEl;
+		if (!gridEl || typeof ResizeObserver !== 'function') {
+			return;
+		}
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = new ResizeObserver((entries) => {
+			const width = entries[MIN_POSITIVE]?.contentRect.width ?? MIN_POSITIVE;
+			if (width <= MIN_POSITIVE) {
+				return;
+			}
+			const nextCols = computeMasonryColumnCount(width);
+			if (nextCols === this.masonryColCount) {
+				return;
+			}
+			this.masonryColCount = nextCols;
+			if (this.layout !== 'masonry') {
+				return;
+			}
+			if (this.showingInitialSkeleton) {
+				this.renderInitialSkeleton();
+				return;
+			}
+			if (this.cardEntries.length > MIN_POSITIVE) {
+				this.rebuildLayout();
+			}
+		});
+		this.resizeObserver.observe(gridEl);
+	}
+
+	private measureColumnCount(): number {
+		const gridEl = this.gridEl;
+		if (!gridEl) {
+			return MIN_COLUMN_COUNT;
+		}
+		const style = this.contentEl.win.getComputedStyle(gridEl);
+		const paddingX = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
+		const safePadding = Number.isFinite(paddingX) ? paddingX : MIN_POSITIVE;
+		const measuredWidth = gridEl.clientWidth > MIN_POSITIVE
+			? gridEl.clientWidth - safePadding
+			: Math.max(
+				MIN_POSITIVE,
+				this.contentEl.clientWidth - (this.panelOpen ? this.panelWidth : MIN_POSITIVE) - safePadding
+			);
+		return computeMasonryColumnCount(
+			measuredWidth > MIN_POSITIVE ? measuredWidth : FALLBACK_CONTENT_WIDTH
+		);
+	}
+
+	private ensureMasonryColumns(): void {
+		const gridEl = this.gridEl;
+		if (!gridEl) {
+			return;
+		}
+		const colCount = Math.max(MIN_COLUMN_COUNT, this.masonryColCount);
+		if (this.masonryColumnEls.length === colCount) {
+			return;
+		}
+		gridEl.empty();
+		gridEl.style.setProperty('--lantai-masonry-cols', String(colCount));
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
+		for (let index = MIN_POSITIVE; index < colCount; index += MIN_COLUMN_COUNT) {
+			this.masonryColumnEls.push(gridEl.createDiv('lantai-gallery-column'));
+			this.masonryColumnHeights.push(MIN_POSITIVE);
+		}
+	}
+
+	private renderInitialSkeleton(): void {
+		const gridEl = this.gridEl;
+		if (!gridEl) {
+			return;
+		}
+		this.showingInitialSkeleton = true;
+		gridEl.empty();
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
+		if (this.layout === 'masonry') {
+			const colCount = Math.max(MIN_COLUMN_COUNT, this.masonryColCount);
+			gridEl.style.setProperty('--lantai-masonry-cols', String(colCount));
+			const columns: HTMLElement[] = [];
+			const heights: number[] = [];
+			for (let col = MIN_POSITIVE; col < colCount; col += MIN_COLUMN_COUNT) {
+				columns.push(gridEl.createDiv('lantai-gallery-column'));
+				heights.push(MIN_POSITIVE);
+			}
+			for (let index = MIN_POSITIVE; index < INITIAL_SKELETON_COUNT; index += MIN_COLUMN_COUNT) {
+				const ratio = SKELETON_MASONRY_RATIOS[index % SKELETON_MASONRY_RATIOS.length] ?? MIN_COLUMN_COUNT;
+				const colIndex = pickShortestColumn(heights);
+				const colEl = columns[colIndex];
+				if (colEl !== undefined) {
+					this.createSkeletonCard(colEl, String(ratio));
+				}
+				heights[colIndex] = (heights[colIndex] ?? MIN_POSITIVE) + estimateMasonryCardWeight(ratio);
+			}
+			return;
+		}
+		gridEl.style.removeProperty('--lantai-masonry-cols');
+		for (let index = MIN_POSITIVE; index < INITIAL_SKELETON_COUNT; index += MIN_COLUMN_COUNT) {
+			this.createSkeletonCard(gridEl, CARD_ASPECT_RATIO);
+		}
+	}
+
+	private createSkeletonCard(parentEl: HTMLElement, aspectRatio: string): void {
+		const cardEl = parentEl.createDiv({
+			attr: { 'aria-hidden': 'true' },
+			cls: 'lantai-gallery-skeleton-card'
+		});
+		const mediaEl = cardEl.createDiv('lantai-gallery-skeleton-media');
+		mediaEl.style.aspectRatio = aspectRatio;
+		const captionEl = cardEl.createDiv('lantai-gallery-skeleton-caption');
+		captionEl.createDiv('lantai-gallery-skeleton-line lantai-gallery-skeleton-line--title');
+		captionEl.createDiv('lantai-gallery-skeleton-line lantai-gallery-skeleton-line--meta');
+	}
+
+	private clearInitialSkeleton(): void {
+		if (!this.showingInitialSkeleton) {
+			return;
+		}
+		this.showingInitialSkeleton = false;
+		this.gridEl?.empty();
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
+	}
+
+	private rebuildLayout(): void {
+		const gridEl = this.gridEl;
+		if (!gridEl) {
+			return;
+		}
+		if (this.showingInitialSkeleton) {
+			this.renderInitialSkeleton();
+			return;
+		}
+		gridEl.replaceChildren();
+		this.masonryColumnEls = [];
+		this.masonryColumnHeights = [];
+		if (this.layout === 'masonry') {
+			this.ensureMasonryColumns();
+			for (const entry of this.cardEntries) {
+				entry.ratio = this.resolveCardRatio(entry.image, entry.skeletonImage.imgEl);
+				entry.skeletonImage.containerEl.style.aspectRatio = String(entry.ratio);
+				entry.weight = estimateMasonryCardWeight(entry.ratio);
+				const colIndex = pickShortestColumn(this.masonryColumnHeights);
+				entry.colIndex = colIndex;
+				this.masonryColumnEls[colIndex]?.append(entry.cardEl);
+				this.masonryColumnHeights[colIndex] = (this.masonryColumnHeights[colIndex] ?? MIN_POSITIVE) + entry.weight;
+			}
+			return;
+		}
+		gridEl.style.removeProperty('--lantai-masonry-cols');
+		for (const entry of this.cardEntries) {
+			entry.colIndex = MIN_POSITIVE;
+			entry.skeletonImage.containerEl.style.aspectRatio = CARD_ASPECT_RATIO;
+			gridEl.append(entry.cardEl);
+		}
+	}
+
+	private resolveCardRatio(image: GalleryImage, imgEl?: HTMLImageElement): number {
+		const cached = this.dimensionCache.get(dimensionCacheKey(image));
+		const natural = imgEl !== undefined
+				&& isValidDimensions(imgEl.naturalWidth, imgEl.naturalHeight)
+			? { height: imgEl.naturalHeight, width: imgEl.naturalWidth }
+			: undefined;
+		return resolveAspectRatio({
+			...(cached === undefined ? {} : { cached }),
+			image,
+			...(natural === undefined ? {} : { natural })
+		});
 	}
 
 	private applySession(session: GallerySession): void {
@@ -1342,12 +1784,7 @@ export class StorageGalleryView extends ItemView {
 	}
 
 	private findCard(key: string): HTMLElement | undefined {
-		for (const child of this.gridEl?.children ?? []) {
-			if (child.instanceOf(HTMLElement) && child.dataset['objectKey'] === key) {
-				return child;
-			}
-		}
-		return undefined;
+		return this.cardByKey.get(key)?.cardEl;
 	}
 
 	private async loadReferences(image: GalleryImage): Promise<RemoteImageReference[]> {
@@ -1371,14 +1808,51 @@ export class StorageGalleryView extends ItemView {
 
 	private patchCard(image: GalleryImage): void {
 		const previous = this.loadedImages.get(image.key);
-		this.loadedImages.set(image.key, previous === undefined ? image : { ...previous, ...image });
-		const card = this.findCard(image.key);
-		if (card === undefined) {
+		const merged = previous === undefined ? image : { ...previous, ...image };
+		this.loadedImages.set(image.key, merged);
+		const entry = this.cardByKey.get(image.key);
+		if (entry === undefined) {
 			return;
 		}
-		const caption = card.querySelector('.lantai-gallery-caption');
+		entry.image = merged;
+		this.syncCardSelection(entry);
+		this.renderCardTags(entry.skeletonImage.containerEl, merged);
+		const caption = entry.cardEl.querySelector('.lantai-gallery-caption');
 		caption?.remove();
-		this.renderCardCaption(card, image);
+		this.renderCardCaption(entry.cardEl, merged);
+	}
+
+	private renderCardTags(frameEl: HTMLElement, image: GalleryImage): void {
+		frameEl.querySelector('.lantai-gallery-tags')?.remove();
+		const tags = image.tags ?? [];
+		if (tags.length === MIN_POSITIVE) {
+			return;
+		}
+		const row = frameEl.createDiv('lantai-gallery-tags');
+		const visible = tags.slice(MIN_POSITIVE, CARD_VISIBLE_TAG_COUNT);
+		for (const name of visible) {
+			const chip = row.createEl('button', {
+				attr: {
+					draggable: 'false',
+					type: 'button'
+				},
+				cls: 'lantai-gallery-tag',
+				text: name
+			});
+			chip.addEventListener('click', (event) => {
+				event.stopPropagation();
+				this.filterByTag(name);
+			});
+			chip.addEventListener('dblclick', (event) => {
+				event.stopPropagation();
+			});
+		}
+		if (tags.length > CARD_VISIBLE_TAG_COUNT) {
+			row.createSpan({
+				cls: 'lantai-gallery-tag-more',
+				text: `+${String(tags.length - CARD_VISIBLE_TAG_COUNT)}`
+			});
+		}
 	}
 
 	private renderCardCaption(cardEl: HTMLElement, image: GalleryImage): void {
@@ -1391,24 +1865,8 @@ export class StorageGalleryView extends ItemView {
 		if (image.timestamp !== undefined) {
 			meta.push(formatGalleryDate(image.timestamp));
 		}
-		if (meta.length > 0) {
+		if (meta.length > MIN_POSITIVE) {
 			caption.createDiv({ cls: 'lantai-gallery-meta', text: meta.join(' · ') });
-		}
-		const tags = image.tags ?? [];
-		if (tags.length === 0) {
-			return;
-		}
-		const row = caption.createDiv('lantai-gallery-tags');
-		const visible = tags.slice(0, CARD_VISIBLE_TAG_COUNT);
-		for (const name of visible) {
-			const chip = row.createEl('button', { cls: 'lantai-gallery-tag', text: name });
-			chip.addEventListener('click', (event) => {
-				event.stopPropagation();
-				this.filterByTag(name);
-			});
-		}
-		if (tags.length > CARD_VISIBLE_TAG_COUNT) {
-			row.createSpan({ text: `+${String(tags.length - CARD_VISIBLE_TAG_COUNT)}` });
 		}
 	}
 
@@ -1428,14 +1886,221 @@ export class StorageGalleryView extends ItemView {
 	}
 
 	private highlightSelected(): void {
-		for (const child of this.gridEl?.children ?? []) {
-			if (child.instanceOf(HTMLElement)) {
-				child.toggleClass('is-selected', child.dataset['objectKey'] === this.selectedKey);
+		for (const entry of this.cardEntries) {
+			entry.cardEl.toggleClass('is-selected', entry.image.key === this.selectedKey);
+		}
+	}
+
+	private buildSelectionControls(controlsEl: HTMLElement): void {
+		const barEl = controlsEl.createDiv('lantai-gallery-selection is-hidden');
+		this.selectionBarEl = barEl;
+		this.selectionCountEl = barEl.createSpan('lantai-gallery-selection-count');
+
+		const deleteButtonEl = barEl.createEl('button', {
+			attr: { type: 'button' },
+			cls: 'lantai-gallery-selection-delete mod-warning'
+		});
+		const iconEl = deleteButtonEl.createSpan({
+			attr: { 'aria-hidden': 'true' },
+			cls: 'lantai-gallery-selection-icon'
+		});
+		setIcon(iconEl, 'trash-2');
+		deleteButtonEl.createSpan({ text: t('gallery.delete') });
+		deleteButtonEl.addEventListener('click', () => {
+			this.confirmBatchDelete().catch((error: unknown) => {
+				this.showError(error);
+			});
+		});
+
+		const cancelButtonEl = barEl.createEl('button', {
+			attr: { type: 'button' },
+			cls: 'lantai-gallery-selection-cancel',
+			text: t('gallery.cancel')
+		});
+		cancelButtonEl.addEventListener('click', () => {
+			this.clearMultiSelection();
+		});
+	}
+
+	private renderCardOverlay(
+		cardEl: HTMLElement,
+		image: GalleryImage,
+		url: string
+	): HTMLButtonElement {
+		const actionsEl = cardEl.createDiv('lantai-gallery-card-actions');
+		createCardActionButton(actionsEl, {
+			icon: 'link-2',
+			label: t('gallery.copyUrl'),
+			onClick: (): void => {
+				this.copyText(url).catch((error: unknown) => {
+					this.showError(error);
+				});
 			}
+		});
+		createCardActionButton(actionsEl, {
+			icon: 'copy',
+			label: t('gallery.copyMarkdown'),
+			onClick: (): void => {
+				this.copyText(this.markdownLink(image, url)).catch((error: unknown) => {
+					this.showError(error);
+				});
+			}
+		});
+		createCardActionButton(actionsEl, {
+			danger: true,
+			icon: 'trash-2',
+			label: t('gallery.delete'),
+			onClick: (): void => {
+				this.confirmDelete(image, url).catch((error: unknown) => {
+					this.showError(error);
+				});
+			}
+		});
+
+		const selectButtonEl = cardEl.createEl('button', {
+			attr: {
+				'aria-label': t('gallery.selectImage', { name: displayTitle(image) }),
+				'aria-pressed': 'false',
+				'draggable': 'false',
+				'type': 'button'
+			},
+			cls: 'lantai-gallery-card-select'
+		});
+		setIcon(selectButtonEl, 'check');
+		selectButtonEl.addEventListener('click', (event) => {
+			event.stopPropagation();
+			this.toggleMultiSelect(image.key);
+		});
+		selectButtonEl.addEventListener('dblclick', (event) => {
+			event.stopPropagation();
+		});
+		return selectButtonEl;
+	}
+
+	private toggleMultiSelect(key: string): void {
+		if (this.multiSelectedKeys.has(key)) {
+			this.multiSelectedKeys.delete(key);
+		} else {
+			this.multiSelectedKeys.add(key);
+		}
+		const entry = this.cardByKey.get(key);
+		if (entry !== undefined) {
+			this.syncCardSelection(entry);
+		}
+		this.syncSelectionBar();
+	}
+
+	private clearMultiSelection(): void {
+		if (this.multiSelectedKeys.size === MIN_POSITIVE) {
+			return;
+		}
+		this.multiSelectedKeys.clear();
+		for (const entry of this.cardEntries) {
+			this.syncCardSelection(entry);
+		}
+		this.syncSelectionBar();
+	}
+
+	private syncCardSelection(entry: GalleryCardEntry): void {
+		const checked = this.multiSelectedKeys.has(entry.image.key);
+		const name = displayTitle(entry.image);
+		entry.cardEl.toggleClass('is-multi-selected', checked);
+		entry.selectButtonEl.toggleClass('is-checked', checked);
+		entry.selectButtonEl.setAttribute('aria-pressed', String(checked));
+		entry.selectButtonEl.setAttribute(
+			'aria-label',
+			t(checked ? 'gallery.deselectImage' : 'gallery.selectImage', { name })
+		);
+	}
+
+	private syncSelectionBar(): void {
+		const count = this.multiSelectedKeys.size;
+		const selecting = count > MIN_POSITIVE;
+		this.gridEl?.toggleClass('is-selecting', selecting);
+		this.selectionBarEl?.toggleClass('is-hidden', !selecting);
+		this.selectionCountEl?.setText(
+			selecting ? t('gallery.selectedCount', { count }) : ''
+		);
+	}
+
+	private async confirmBatchDelete(): Promise<void> {
+		const source = this.source;
+		const keys = [...this.multiSelectedKeys];
+		if (!source || keys.length === MIN_POSITIVE) {
+			return;
+		}
+		if (keys.length === REMOVE_SINGLE_ENTRY) {
+			const singleKey = keys[MIN_POSITIVE];
+			if (singleKey === undefined) {
+				return;
+			}
+			const image = this.loadedImages.get(singleKey);
+			if (image === undefined) {
+				return;
+			}
+			const url = this.previewUrls.get(singleKey) ?? image.url ?? '';
+			await this.confirmDelete(image, url);
+			return;
+		}
+		new DeleteStorageImageModal({
+			app: this.app,
+			description: batchDeleteDescription(source.kind, keys.length),
+			onConfirm: async (): Promise<void> => {
+				if (source !== this.source) {
+					throw new Error(t('errors.galleryProfileChanged'));
+				}
+				await this.deleteSelectedImages(source, keys);
+			},
+			references: [],
+			title: t('gallery.batchDeleteTitle', { count: keys.length })
+		}).open();
+	}
+
+	private async deleteSelectedImages(
+		source: GalleryDataSource,
+		keys: readonly string[]
+	): Promise<void> {
+		let deleted = MIN_POSITIVE;
+		let failed = MIN_POSITIVE;
+		for (const key of keys) {
+			const image = this.loadedImages.get(key);
+			if (image === undefined) {
+				continue;
+			}
+			try {
+				await source.delete(image);
+				this.removeCard(key);
+				deleted += REMOVE_SINGLE_ENTRY;
+			} catch (error) {
+				failed += REMOVE_SINGLE_ENTRY;
+				console.error('Failed to delete gallery image', error);
+			}
+		}
+		this.clearMultiSelection();
+		if (failed > MIN_POSITIVE) {
+			new Notice(t('gallery.batchDeletePartialNotice', { deleted, failed }));
+			return;
+		}
+		if (deleted > MIN_POSITIVE) {
+			new Notice(t('gallery.batchDeletedNotice', { count: deleted }));
 		}
 	}
 }
 /* eslint-enable perfectionist/sort-classes -- lifecycle and loading steps stay in execution order. */
+
+/** Exposed for unit tests. */
+export function batchDeleteDescription(
+	kind: GallerySourceKind,
+	count: number
+): string {
+	if (kind === 'lantai') {
+		return t('gallery.batchDeletesLanTai', { count });
+	}
+	if (kind === 'vault') {
+		return t('gallery.batchDeletesVault', { count });
+	}
+	return t('gallery.batchDeletesStorage', { count });
+}
 
 /** Exposed for unit tests. */
 export function galleryTagSearchQuery(name: string): string {
@@ -1488,6 +2153,32 @@ export function sortOptionId(sort: GallerySortKey, order: GallerySortOrder): str
 
 function bucketGalleryProfiles(profiles: readonly StorageProfile[]): StorageProfile[] {
 	return profiles.filter((profile) => profile.provider !== 'lantai');
+}
+
+function createCardActionButton(
+	parentEl: HTMLElement,
+	options: CreateCardActionButtonOptions
+): void {
+	const buttonEl = parentEl.createEl('button', {
+		attr: {
+			'aria-label': options.label,
+			'draggable': 'false',
+			'title': options.label,
+			'type': 'button'
+		},
+		cls: 'lantai-gallery-card-action'
+	});
+	if (options.danger === true) {
+		buttonEl.addClass('is-danger');
+	}
+	setIcon(buttonEl, options.icon);
+	buttonEl.addEventListener('click', (event) => {
+		event.stopPropagation();
+		options.onClick();
+	});
+	buttonEl.addEventListener('dblclick', (event) => {
+		event.stopPropagation();
+	});
 }
 
 function displayTitle(image: GalleryImage): string {

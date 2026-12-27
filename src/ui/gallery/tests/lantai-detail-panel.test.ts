@@ -199,4 +199,31 @@ describe('GalleryDetailPanel', () => {
 		expect(onOpenNote).toHaveBeenCalledTimes(1);
 		expect(onOpenNote).toHaveBeenCalledWith('notes/daily.md');
 	});
+
+	it('wraps preview image in a fixed skeleton frame with eager high priority', () => {
+		const host = document.body.createDiv();
+		const panel = new GalleryDetailPanel(host, {
+			loadReferences: (): Promise<RemoteImageReference[]> => Promise.resolve([]),
+			onClose: (): void => undefined,
+			onDelete: (): void => undefined,
+			onOpenNote: (): void => undefined,
+			onUpdated: (): void => undefined
+		});
+		panel.show(
+			image({ image: { format: 'webp', height: 600, width: 800 } }),
+			manageableSource(),
+			'https://cdn/a.webp'
+		);
+
+		const frame = host.querySelector('.lantai-detail-preview-frame');
+		const preview = host.querySelector('.lantai-detail-preview');
+		expect(frame).not.toBeNull();
+		expect(frame?.hasClass('lantai-skeleton-frame')).toBe(true);
+		expect(frame?.querySelector('.lantai-skeleton-pulse')).not.toBeNull();
+		expect(preview).toBeInstanceOf(HTMLImageElement);
+		expect(preview?.getAttribute('loading')).toBe('eager');
+		expect(preview?.getAttribute('fetchpriority')).toBe('high');
+		expect(preview?.getAttribute('width')).toBe('800');
+		expect(preview?.getAttribute('height')).toBe('600');
+	});
 });

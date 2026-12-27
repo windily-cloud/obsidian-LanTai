@@ -6,7 +6,9 @@ import {
 
 import type { StorageProfile } from '../../../settings/sections/s3/storage-profile.ts';
 
+import { t } from '../../../i18n/index.ts';
 import {
+	batchDeleteDescription,
 	galleryTagSearchQuery,
 	getObjectFileName,
 	parseSortOption,
@@ -50,6 +52,13 @@ describe('storage gallery helpers', () => {
 
 	it('writes tag search queries', () => {
 		expect(galleryTagSearchQuery('风景')).toBe('tag:风景');
+	});
+
+	it('picks source-appropriate batch delete descriptions', () => {
+		expect(batchDeleteDescription('lantai', 3)).toBe(t('gallery.batchDeletesLanTai', { count: 3 }));
+		expect(batchDeleteDescription('vault', 2)).toBe(t('gallery.batchDeletesVault', { count: 2 }));
+		expect(batchDeleteDescription('bucket', 4)).toBe(t('gallery.batchDeletesStorage', { count: 4 }));
+		expect(batchDeleteDescription('recent', 5)).toBe(t('gallery.batchDeletesStorage', { count: 5 }));
 	});
 });
 

@@ -15,6 +15,8 @@ import { t } from '../../i18n/index.ts';
 import { formatBytes } from '../../lantai/lantai-account.ts';
 import { isManageableSource } from '../../storage/gallery-source.ts';
 import { formatGalleryDate } from './gallery-session.ts';
+import { isValidDimensions } from './image-dimensions.ts';
+import { createSkeletonImage } from './skeleton-image.ts';
 
 interface GalleryDetailInfoRow {
 	readonly name: string;
@@ -130,9 +132,16 @@ export class GalleryDetailPanel {
 		const image = this.currentImage();
 		const block = this.host.createDiv('lantai-detail-preview-block');
 		if (this.previewUrl !== '') {
-			block.createEl('img', {
-				attr: { alt: image.name, src: this.previewUrl },
-				cls: 'lantai-detail-preview'
+			const meta = image.image;
+			const hasDims = meta !== undefined && isValidDimensions(meta.width, meta.height);
+			createSkeletonImage(block, {
+				alt: image.name,
+				containerClass: 'lantai-detail-preview-frame',
+				fetchPriority: 'high',
+				...(hasDims ? { height: meta.height, width: meta.width } : {}),
+				imgClass: 'lantai-detail-preview',
+				loading: 'eager',
+				src: this.previewUrl
 			});
 		}
 		this.renderFilename(block);

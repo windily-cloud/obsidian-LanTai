@@ -161,9 +161,11 @@
 }
 
 .lantai-gallery {
+	box-sizing: border-box;
 	display: flex;
 	flex-direction: column;
 	height: 100%;
+	max-width: none;
 	min-height: 0;
 	overflow: hidden;
 	width: 100%;
@@ -189,8 +191,51 @@
 			align-items: center;
 			display: flex;
 			flex: 0 0 auto;
+			flex-wrap: nowrap;
 			gap: var(--size-4-2);
 			margin-inline-start: auto;
+		}
+
+		.lantai-gallery-selection {
+			align-items: center;
+			display: inline-flex;
+			flex: 0 0 auto;
+			gap: var(--size-4-2);
+			padding-inline-end: var(--size-4-1);
+			white-space: nowrap;
+
+			&.is-hidden {
+				display: none;
+			}
+		}
+
+		.lantai-gallery-selection-count {
+			color: var(--text-muted);
+			font-size: var(--font-ui-smaller);
+			font-weight: var(--font-medium);
+			white-space: nowrap;
+		}
+
+		.lantai-gallery-selection-delete,
+		.lantai-gallery-selection-cancel {
+			align-items: center;
+			cursor: pointer;
+			display: inline-flex;
+			font-size: var(--font-ui-smaller);
+			gap: var(--size-4-1);
+			height: 1.75rem;
+			padding: 0 var(--size-4-2);
+		}
+
+		.lantai-gallery-selection-icon {
+			display: inline-flex;
+			height: 0.875rem;
+			width: 0.875rem;
+
+			svg {
+				height: 100%;
+				width: 100%;
+			}
 		}
 
 		.lantai-gallery-profile {
@@ -274,31 +319,32 @@
 	}
 
 	.lantai-gallery-grid {
+		box-sizing: border-box;
 		display: grid;
 		gap: var(--size-4-4);
 		grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
-		margin-inline: auto;
-		max-width: 96rem;
+		max-width: none;
 		padding: var(--size-4-4);
 		width: 100%;
 
 		&.lantai-gallery-grid--masonry {
-			column-gap: var(--size-4-4);
-			column-width: 220px;
-			display: block;
-
-			.lantai-gallery-card {
-				break-inside: avoid;
-				display: inline-block;
-				margin-block-end: var(--size-4-4);
-				width: 100%;
-			}
-
-			.lantai-gallery-image {
-				aspect-ratio: auto;
-				height: auto;
-			}
+			align-items: start;
+			display: grid;
+			gap: var(--size-4-4);
+			grid-template-columns: repeat(var(--lantai-masonry-cols, 1), minmax(0, 1fr));
 		}
+
+		&.is-selecting .lantai-gallery-card-select {
+			opacity: 1;
+			pointer-events: auto;
+		}
+	}
+
+	.lantai-gallery-column {
+		display: flex;
+		flex-direction: column;
+		gap: var(--size-4-4);
+		min-width: 0;
 	}
 
 	.lantai-gallery-card {
@@ -307,6 +353,7 @@
 		border-radius: var(--radius-m);
 		box-shadow: var(--shadow-s);
 		overflow: hidden;
+		position: relative;
 		transition: border-color 120ms ease, box-shadow 120ms ease;
 
 		&[draggable='true'] {
@@ -314,6 +361,26 @@
 
 			&:active {
 				cursor: grabbing;
+			}
+		}
+
+		&.is-multi-selected {
+			border-color: var(--interactive-accent);
+			box-shadow: 0 0 0 1px var(--interactive-accent), var(--shadow-s);
+
+			.lantai-gallery-card-select {
+				opacity: 1;
+				pointer-events: auto;
+			}
+		}
+
+		&:hover,
+		&:focus-within {
+			.lantai-gallery-card-actions,
+			.lantai-gallery-card-select,
+			.lantai-gallery-tags {
+				opacity: 1;
+				pointer-events: auto;
 			}
 		}
 
@@ -327,12 +394,138 @@
 		}
 	}
 
-	.lantai-gallery-image {
-		aspect-ratio: 1;
-		background: var(--background-primary-alt);
-		display: block;
-		object-fit: contain;
+	.lantai-gallery-card-actions {
+		display: flex;
+		gap: 0.25rem;
+		inset-block-start: 0.5rem;
+		inset-inline-start: 0.5rem;
+		opacity: 0;
+		pointer-events: none;
+		position: absolute;
+		transition: opacity 120ms ease;
+		z-index: 2;
+	}
+
+	.lantai-gallery-card-action {
+		align-items: center;
+		backdrop-filter: blur(4px);
+		background: color-mix(in srgb, var(--background-primary) 88%, transparent);
+		border: 1px solid var(--background-modifier-border);
+		border-radius: var(--radius-s);
+		box-shadow: var(--shadow-s);
+		color: var(--text-muted);
+		cursor: pointer;
+		display: inline-flex;
+		height: 1.75rem;
+		justify-content: center;
+		padding: 0;
+		transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+		width: 1.75rem;
+
+		svg {
+			height: 0.9rem;
+			width: 0.9rem;
+		}
+
+		&:hover,
+		&:focus-visible {
+			background: var(--interactive-accent);
+			border-color: var(--interactive-accent);
+			color: var(--text-on-accent);
+		}
+
+		&.is-danger:hover,
+		&.is-danger:focus-visible {
+			background: var(--text-error);
+			border-color: var(--text-error);
+			color: white;
+		}
+	}
+
+	.lantai-gallery-card-select {
+		align-items: center;
+		background: rgb(0 0 0 / 68%);
+		border: 2px solid rgb(255 255 255 / 92%);
+		border-radius: var(--radius-s);
+		box-shadow: var(--shadow-s);
+		color: transparent;
+		cursor: pointer;
+		display: inline-flex;
+		height: 1.5rem;
+		inset-block-start: 0.5rem;
+		inset-inline-end: 0.5rem;
+		justify-content: center;
+		opacity: 0;
+		padding: 0;
+		pointer-events: none;
+		position: absolute;
+		transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
+		width: 1.5rem;
+		z-index: 2;
+
+		svg {
+			height: 0.875rem;
+			width: 0.875rem;
+			stroke-width: 2.5;
+		}
+
+		&:hover {
+			background: rgb(0 0 0 / 82%);
+			color: rgb(255 255 255 / 72%);
+		}
+
+		&.is-checked {
+			background: var(--interactive-accent);
+			border-color: var(--interactive-accent);
+			color: var(--text-on-accent);
+		}
+	}
+
+	@media (hover: none) {
+		.lantai-gallery-card-actions,
+		.lantai-gallery-card-select,
+		.lantai-gallery-tags {
+			opacity: 1;
+			pointer-events: auto;
+		}
+	}
+
+	.lantai-gallery-skeleton-card {
+		background: var(--background-secondary);
+		border: 1px solid var(--background-modifier-border);
+		border-radius: var(--radius-m);
+		box-shadow: var(--shadow-s);
+		overflow: hidden;
+	}
+
+	.lantai-gallery-skeleton-media {
+		animation: lantai-skeleton-pulse 1.5s ease-in-out infinite;
+		background: var(--background-modifier-hover);
 		width: 100%;
+	}
+
+	.lantai-gallery-skeleton-caption {
+		align-items: center;
+		display: flex;
+		flex-direction: column;
+		gap: var(--size-4-2);
+		padding: var(--size-4-3);
+	}
+
+	.lantai-gallery-skeleton-line {
+		animation: lantai-skeleton-pulse 1.5s ease-in-out infinite;
+		background: var(--background-modifier-hover);
+		border-radius: var(--radius-s);
+		height: 0.75rem;
+
+		&.lantai-gallery-skeleton-line--title {
+			width: 70%;
+		}
+
+		&.lantai-gallery-skeleton-line--meta {
+			height: 0.65rem;
+			width: 45%;
+		}
 	}
 
 	.lantai-gallery-caption {
@@ -362,19 +555,37 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--size-4-1);
+		inset-block-end: 0.5rem;
+		inset-inline-end: 0.5rem;
+		inset-inline-start: 0.5rem;
+		opacity: 0;
+		pointer-events: none;
+		position: absolute;
+		transition: opacity 120ms ease;
+		z-index: 2;
+	}
+
+	.lantai-gallery-tag,
+	.lantai-gallery-tag-more {
+		backdrop-filter: blur(4px);
+		background: rgb(0 0 0 / 68%);
+		border: 1px solid rgb(255 255 255 / 16%);
+		border-radius: var(--radius-s);
+		color: rgb(255 255 255 / 92%);
+		font-size: var(--font-ui-smaller);
+		line-height: 1.3;
+		padding: 0.1rem 0.45rem;
 	}
 
 	.lantai-gallery-tag {
-		background: var(--background-modifier-hover);
-		border: 0;
-		border-radius: var(--radius-s);
-		color: var(--text-muted);
 		cursor: pointer;
-		font-size: var(--font-ui-smaller);
-		padding: 0.1rem 0.4rem;
+		transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 
-		&:hover {
-			color: var(--text-normal);
+		&:hover,
+		&:focus-visible {
+			background: var(--interactive-accent);
+			border-color: var(--interactive-accent);
+			color: var(--text-on-accent);
 		}
 	}
 
@@ -395,6 +606,11 @@
 			margin-inline-start: 0;
 			max-width: none;
 			width: 100%;
+		}
+
+		.lantai-gallery-controls {
+			flex-wrap: wrap;
+			justify-content: flex-end;
 		}
 	}
 }
@@ -466,22 +682,146 @@
 		justify-content: center;
 		overflow: hidden;
 		overscroll-behavior: contain;
+		position: relative;
 		touch-action: none;
 		width: 100%;
 	}
 
+	.lantai-gallery-lightbox-skeleton {
+		animation: lantai-skeleton-pulse 1.5s ease-in-out infinite;
+		background: rgb(255 255 255 / 12%);
+		border-radius: var(--radius-m);
+		height: min(50vh, 20rem);
+		pointer-events: none;
+		position: absolute;
+		width: min(60vw, 28rem);
+	}
+
+	.lantai-gallery-lightbox-error {
+		align-items: center;
+		color: rgb(255 255 255 / 65%);
+		display: flex;
+		inset: 0;
+		justify-content: center;
+		pointer-events: none;
+		position: absolute;
+	}
+
 	.lantai-gallery-lightbox-image {
-		display: block;
 		cursor: grab;
+		display: block;
 		max-height: 100%;
 		max-width: 100%;
 		object-fit: contain;
+		opacity: 0;
 		transform-origin: center;
+		transition: opacity 150ms ease;
 		user-select: none;
+
+		&.is-instant {
+			transition: none;
+		}
+
+		&.is-loaded {
+			opacity: 1;
+		}
+
+		&.is-hidden {
+			display: none;
+		}
 
 		&.is-dragging {
 			cursor: grabbing;
 		}
+	}
+}
+
+@keyframes lantai-skeleton-pulse {
+	0%,
+	100% {
+		opacity: 0.45;
+	}
+
+	50% {
+		opacity: 0.9;
+	}
+}
+
+.lantai-skeleton-frame {
+	display: block;
+	overflow: hidden;
+	position: relative;
+	width: 100%;
+
+	&.is-loaded,
+	&.is-error {
+		background: var(--background-primary-alt);
+	}
+}
+
+.lantai-skeleton-pulse {
+	animation: lantai-skeleton-pulse 1.5s ease-in-out infinite;
+	background: var(--background-modifier-hover);
+	inset: 0;
+	pointer-events: none;
+	position: absolute;
+}
+
+.lantai-skeleton-img {
+	display: block;
+	height: 100%;
+	inset: 0;
+	object-fit: contain;
+	opacity: 0;
+	position: absolute;
+	transition: opacity 150ms ease;
+	width: 100%;
+
+	&.is-instant {
+		transition: none;
+	}
+
+	&.is-loaded {
+		opacity: 1;
+	}
+
+	&.is-hidden {
+		display: none;
+	}
+}
+
+.lantai-skeleton-error {
+	align-items: center;
+	color: var(--text-faint);
+	display: flex;
+	inset: 0;
+	justify-content: center;
+	position: absolute;
+}
+
+.lantai-skeleton-error-icon {
+	display: inline-flex;
+	height: 1.5rem;
+	width: 1.5rem;
+
+	svg {
+		height: 100%;
+		width: 100%;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.lantai-skeleton-pulse,
+	.lantai-gallery-skeleton-media,
+	.lantai-gallery-skeleton-line,
+	.lantai-gallery-lightbox-skeleton {
+		animation: none;
+		opacity: 0.65;
+	}
+
+	.lantai-skeleton-img,
+	.lantai-gallery-lightbox-container .lantai-gallery-lightbox-image {
+		transition: none;
 	}
 }
 
@@ -573,12 +913,14 @@ $lantai-image-layouts: (
 		gap: var(--size-4-1);
 	}
 
+	.lantai-detail-preview-frame {
+		border-radius: var(--radius-m);
+		height: 12rem;
+		width: 100%;
+	}
+
 	.lantai-detail-preview {
 		border-radius: var(--radius-m);
-		display: block;
-		margin: 0 auto;
-		max-height: 12rem;
-		max-width: 100%;
 		object-fit: contain;
 	}
 
