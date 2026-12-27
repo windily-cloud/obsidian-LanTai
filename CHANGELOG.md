@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.0.13
+
+- feat: 实现画廊零偏移骨架屏、最短列瀑布流、全宽布局与多选操作
+- chore: 统一 JSON 为 tab 缩进
+
 ## 0.0.12
 
 - fix: 移除仅测试使用的 displayMigrationSection，收紧 export
